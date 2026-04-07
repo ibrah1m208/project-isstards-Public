@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ARENA — Biometric Login</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Rajdhani:wght@300;500;700&display=swap');
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg: #020a04;
+    --bg2: #071009;
+    --green: #00ff41;
+    --green-dim: #00c832;
+    --green-muted: rgba(0,255,65,0.15);
+    --green-faint: rgba(0,255,65,0.05);
+    --red: #ff2d55;
+    --amber: #ffb800;
+    --text: #c8ffd4;
+    --text-dim: #5a8c65;
+    --border: rgba(0,255,65,0.2);
+    --scan-speed: 3s;
+  }
+
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Share Tech Mono', monospace;
+    overflow: hidden;
+  }
+
+  /* scanline overlay */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: repeating-linear-gradient(
+      0deg,
+      transparent,
+      transparent 2px,
+      rgba(0,255,65,0.015) 2px,
+      rgba(0,255,65,0.015) 4px
+    );
+    pointer-events: none;
+    z-index: 999;
+  }
+
+  /* rolling scan bar */
+  body::after {
+    content: '';
+    position: fixed;
+    left: 0; right: 0;
+    height: 3px;
+    background: linear-gradient(90deg, transparent, var(--green), transparent);
+    opacity: 0.4;
+    animation: scan var(--scan-speed) linear infinite;
+    z-index: 1000;
+    pointer-events: none;
+  }
+  @keyframes scan { from { top: -4px; } to { top: 100vh; } }
+
+  .layout {
+    height: 100vh;
+    display: grid;
+    place-items: center;
+  }
+
+  .card {
+    width: min(920px, 96vw);
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0;
+    border: 1px solid var(--border);
+    background: var(--bg2);
+    box-shadow: 0 0 60px rgba(0,255,65,0.08), inset 0 0 40px rgba(0,255,65,0.02);
+    position: relative;
+  }
+
+  .card::before {
+    content: 'CS6.201 // ARENA // BIOMETRIC GATEWAY v2.1.0';
+    position: absolute;
+    top: -1px; left: 50%;
+    transform: translateX(-50%) translateY(-50%);
+    background: var(--bg2);
+    color: var(--text-dim);
+    font-size: 0.6rem;
+    letter-spacing: 0.15em;
+    padding: 2px 16px;
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  /* ── Left panel: camera ── */
+  .cam-panel {
+    padding: 36px 32px;
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .panel-label {
+    font-size: 0.6rem;
+    letter-spacing: 0.2em;
+    color: var(--text-dim);
+    text-transform: uppercase;
+  }
+
+  .cam-wrapper {
+    position: relative;
+    background: #000;
+    aspect-ratio: 4/3;
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+
+  #video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);
+    display: block;
+  }
+
+  #canvas { display: none; }
+
+  /* corner brackets */
+  .cam-wrapper::before, .cam-wrapper::after {
+    content: '';
+    position: absolute;
+    width: 20px; height: 20px;
+    border-color: var(--green);
+    border-style: solid;
+    z-index: 2;
+  }
+  .cam-wrapper::before { top: 8px; left: 8px; border-width: 2px 0 0 2px; }
+  .cam-wrapper::after  { bottom: 8px; right: 8px; border-width: 0 2px 2px 0; }
+
+  .cam-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  /* face reticle */
+  .reticle {
+    width: 120px; height: 140px;
+    border: 1px dashed rgba(0,255,65,0.4);
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px rgba(0,255,65,0.1);
+    animation: pulse-reticle 2s ease-in-out infinite;
+  }
+  @keyframes pulse-reticle {
+    0%, 100% { border-color: rgba(0,255,65,0.4); }
+    50%       { border-color: rgba(0,255,65,0.8); }
+  }
+
+  .cam-status {
+    font-size: 0.65rem;
+    color: var(--text-dim);
+    letter-spacing: 0.1em;
+    min-height: 1.2em;
+  }
+  .cam-status.active { color: var(--green); }
+  .cam-status.error  { color: var(--red); }
+
+  /* ── Right panel: info + controls ── */
+  .info-panel {
+    padding: 36px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    justify-content: space-between;
+  }
+
+  .arena-logo {
+    font-family: 'Rajdhani', sans-serif;
+    font-weight: 700;
+    font-size: 3.2rem;
+    color: var(--green);
+    line-height: 1;
+    text-shadow: 0 0 30px rgba(0,255,65,0.5);
+    letter-spacing: 0.05em;
+  }
+  .arena-logo span {
+    display: block;
+    font-size: 0.7rem;
+    font-family: 'Share Tech Mono', monospace;
+    font-weight: 300;
+    color: var(--text-dim);
+    letter-spacing: 0.25em;
+    margin-top: 4px;
+  }
+
+  .divider {
+    height: 1px;
+    background: var(--border);
+  }
+
+  .instruction-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .step {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    line-height: 1.5;
+  }
+  .step-num {
+    color: var(--green);
+    font-size: 0.65rem;
+    min-width: 18px;
+    margin-top: 1px;
+    opacity: 0.7;
+  }
+
+  /* Auth status ticker */
+  .status-ticker {
+    background: var(--green-faint);
+    border: 1px solid var(--border);
+    padding: 10px 14px;
+    font-size: 0.65rem;
+    color: var(--text-dim);
+    letter-spacing: 0.08em;
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .status-ticker .dot {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--text-dim);
+    flex-shrink: 0;
+    animation: blink 1.2s ease-in-out infinite;
+  }
+  .status-ticker.ok .dot    { background: var(--green); }
+  .status-ticker.fail .dot  { background: var(--red); animation: none; }
+  .status-ticker.ok         { color: var(--green); border-color: rgba(0,255,65,0.4); }
+  .status-ticker.fail       { color: var(--red); border-color: rgba(255,45,85,0.4); }
+  @keyframes blink { 0%,100%{opacity:1}50%{opacity:0.2} }
+
+  /* Progress bar during auth */
+  .progress-bar {
+    height: 2px;
+    background: var(--border);
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity 0.3s;
+  }
+  .progress-bar.active { opacity: 1; }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--green);
+    transition: width 1.8s cubic-bezier(0.1, 0.8, 0.3, 1);
+  }
+  .progress-bar.active .progress-fill { width: 90%; }
+  .progress-bar.done .progress-fill { width: 100%; }
+
+  /* Buttons */
+  .btn {
+    font-family: 'Share Tech Mono', monospace;
+    font-size: 0.75rem;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    padding: 14px 24px;
+    border: 1px solid;
+    cursor: pointer;
+    transition: all 0.15s;
+    position: relative;
+    overflow: hidden;
+  }
+  .btn::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: currentColor;
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+  .btn:hover::after { opacity: 0.08; }
+  .btn:active::after { opacity: 0.15; }
+
+  .btn-primary {
+    background: transparent;
+    border-color: var(--green);
+    color: var(--green);
+  }
+  .btn-primary:hover {
+    box-shadow: 0 0 20px rgba(0,255,65,0.2);
+  }
+  .btn-secondary {
+    background: transparent;
+    border-color: var(--border);
+    color: var(--text-dim);
+  }
+  .btn-secondary:hover { border-color: var(--green); color: var(--green); }
+
+  .btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+  .btn:disabled::after { display: none; }
+
+  .btn-row {
+    display: flex;
+    gap: 10px;
+  }
+  .btn-row .btn { flex: 1; }
+
+  .footer-note {
+    font-size: 0.58rem;
+    color: var(--text-dim);
+    opacity: 0.5;
+    letter-spacing: 0.08em;
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <div class="card">
+    <!-- Left: Camera -->
+    <div class="cam-panel">
+      <div class="panel-label">// live feed — cam_0</div>
+      <div class="cam-wrapper">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="canvas"></canvas>
+        <div class="cam-overlay">
+          <div class="reticle"></div>
+        </div>
+      </div>
+      <div class="cam-status" id="camStatus">initialising camera…</div>
+    </div>
+
+    <!-- Right: Info + controls -->
+    <div class="info-panel">
+      <div>
+        <div class="arena-logo">
+          ARENA
+          <span>identity-verified multiplayer</span>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="instruction-block">
+        <div class="step">
+          <span class="step-num">[1]</span>
+          <span>Allow camera access when prompted by your browser.</span>
+        </div>
+        <div class="step">
+          <span class="step-num">[2]</span>
+          <span>Position your face within the reticle and ensure adequate lighting.</span>
+        </div>
+        <div class="step">
+          <span class="step-num">[3]</span>
+          <span>Press <strong style="color:var(--green)">AUTHENTICATE</strong> to submit a biometric scan.</span>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div>
+        <div class="status-ticker" id="statusTicker">
+          <div class="dot"></div>
+          <span id="statusText">awaiting authentication…</span>
+        </div>
+        <div class="progress-bar" id="progressBar">
+          <div class="progress-fill" id="progressFill"></div>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn btn-secondary" id="btnCam" onclick="startCamera()">
+          ↺ CAMERA
+        </button>
+        <button class="btn btn-primary" id="btnAuth" onclick="authenticate()" disabled>
+          ▶ AUTHENTICATE
+        </button>
+      </div>
+
+      <div class="footer-note">
+        CS6.201 · IIIT Hyderabad · password-less biometric gateway
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let stream = null;
+
+async function startCamera() {
+  const video = document.getElementById('video');
+  const camStatus = document.getElementById('camStatus');
+  const btnAuth = document.getElementById('btnAuth');
+
+  try {
+    if (stream) {
+      stream.getTracks().forEach(t => t.stop());
+    }
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width:640, height:480 } });
+    video.srcObject = stream;
+    camStatus.textContent = '● live feed active';
+    camStatus.className = 'cam-status active';
+    btnAuth.disabled = false;
+  } catch(e) {
+    camStatus.textContent = '✗ camera access denied: ' + e.message;
+    camStatus.className = 'cam-status error';
+    btnAuth.disabled = true;
+  }
+}
+
+function setStatus(msg, cls = '') {
+  const ticker = document.getElementById('statusTicker');
+  document.getElementById('statusText').textContent = msg;
+  ticker.className = 'status-ticker ' + cls;
+}
+
+async function authenticate() {
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const btn = document.getElementById('btnAuth');
+  const pb = document.getElementById('progressBar');
+
+  if (!stream) { setStatus('camera not active', 'fail'); return; }
+
+  // Capture frame
+  canvas.width = video.videoWidth || 640;
+  canvas.height = video.videoHeight || 480;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(video, 0, 0);
+
+  // Strip data URL header to get pure base64
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+  const base64 = dataUrl.split(',')[1];
+
+  btn.disabled = true;
+  setStatus('scanning biometric data…');
+  pb.className = 'progress-bar active';
+
+  try {
+    const resp = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_data: base64 }),
+    });
+
+    pb.className = 'progress-bar done';
+
+    if (resp.ok) {
+      const data = await resp.json();
+      setStatus(`identity confirmed — ${data.name}`, 'ok');
+      setTimeout(() => { window.location.href = '/lobby'; }, 1200);
+    } else {
+      const err = await resp.json();
+      setStatus('access denied: ' + (err.detail || 'no match'), 'fail');
+      btn.disabled = false;
+      pb.className = 'progress-bar';
+    }
+  } catch(e) {
+    setStatus('network error: ' + e.message, 'fail');
+    btn.disabled = false;
+    pb.className = 'progress-bar';
+  }
+}
+
+// Auto-start camera on load
+window.addEventListener('load', startCamera);
+</script>
+</body>
+</html>
