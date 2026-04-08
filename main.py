@@ -8,6 +8,7 @@ Start with:
 import json
 import os
 import sys
+from contextlib import asynccontextmanager
 
 from fastapi import (
     Cookie,
@@ -27,20 +28,17 @@ from db import mongo_client as mongo
 from session import create_session, delete_session, get_session
 import ws_manager as wm
 
-# Import the provided black-box module (must be in same directory or PYTHONPATH)
 sys.path.insert(0, os.path.dirname(__file__))
 from facial_recognition_module import find_closest_match
 
-app = FastAPI(title="CS6.201 Arena")
 
-# ── Startup ────────────────────────────────────────────────────────────────────
-
-@app.on_event("startup")
-async def startup():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     mysql.init_db()
+    yield
 
 
-# ── Static files ───────────────────────────────────────────────────────────────
+app = FastAPI(title="CS6.201 Arena", lifespan=lifespan)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
@@ -89,37 +87,25 @@ class LoginRequest(BaseModel):
 
 
 @app.post("/api/login")
-async def login(req: LoginRequest, response: JSONResponse):
-    # Fetch all images from MongoDB
+async def login(req: LoginRequest):
     db_images = await mongo.get_all_images()
     if not db_images:
         raise HTTPException(status_code=503, detail="No profile images in database. Run scraper first.")
 
-    # Black-box facial recognition
     matched_uid = find_closest_match(req.image_data, db_images)
     if matched_uid is None:
         raise HTTPException(status_code=401, detail="Face not recognised. Please try again.")
 
-    # Cross-reference with MySQL
     user = mysql.get_user(matched_uid)
     if not user:
         raise HTTPException(status_code=401, detail="User record not found in database.")
 
-    # Create session
     token = create_session(matched_uid, user["name"])
     mysql.set_online(matched_uid, True)
-
-    # Notify lobby of updated presence
     await wm.broadcast_lobby_update()
 
     resp = JSONResponse({"uid": matched_uid, "name": user["name"]})
-    resp.set_cookie(
-        "arena_session",
-        token,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 8,
-    )
+    resp.set_cookie("arena_session", token, httponly=True, samesite="lax", max_age=60 * 60 * 8)
     return resp
 
 
@@ -138,8 +124,6 @@ async def logout(arena_session: str = Cookie(default=None), session=Depends(requ
 async def me(session=Depends(require_session)):
     return session
 
-
-# ── Leaderboard API ────────────────────────────────────────────────────────────
 
 @app.get("/api/leaderboard")
 async def leaderboard():
@@ -164,8 +148,7 @@ async def ws_lobby(websocket: WebSocket, arena_session: str = Cookie(default=Non
 
     try:
         while True:
-            raw = await websocket.receive_text()
-            msg = json.loads(raw)
+            msg = json.loads(await websocket.receive_text())
             mtype = msg.get("type")
 
             if mtype == "challenge":
@@ -201,8 +184,7 @@ async def ws_game(websocket: WebSocket, room_id: str, arena_session: str = Cooki
 
     try:
         while True:
-            raw = await websocket.receive_text()
-            msg = json.loads(raw)
+            msg = json.loads(await websocket.receive_text())
             if msg.get("type") == "move":
                 cell = msg.get("cell")
                 if isinstance(cell, int) and 0 <= cell <= 8:
