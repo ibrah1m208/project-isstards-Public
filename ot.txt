@@ -1,0 +1,603 @@
+"""
+main.py  –  FastAPI entry point for the Identity-Verified Multiplayer Arena.
+
+Start with:
+    uv run uvicorn main:app --reload --host 0.0.0.0 --port 8000
+"""
+
+import json
+import os
+import sys
+from contextlib import asynccontextmanager
+
+from fastapi import (
+    Cookie,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from db import mysql_client as mysql
+from db import mongo_client as mongo
+from session import create_session, delete_session, get_session
+import ws_manager as wm
+
+sys.path.insert(0, os.path.dirname(__file__))
+from facial_recognition_module import find_closest_match
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    mysql.init_db()
+    yield
+
+
+app = FastAPI(title="CS6.201 Arena", lifespan=lifespan)
+
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+# ── Auth dependency ────────────────────────────────────────────────────────────
+
+def require_session(arena_session: str = Cookie(default=None)):
+    if not arena_session:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    s = get_session(arena_session)
+    if not s:
+        raise HTTPException(status_code=401, detail="Session expired")
+    return s
+
+
+# ── Pages ──────────────────────────────────────────────────────────────────────
+
+@app.get("/", response_class=HTMLResponse)
+async def root():
+    with open("static/login.html") as f:
+        return HTMLResponse(f.read())
+
+
+@app.get("/lobby", response_class=HTMLResponse)
+async def lobby_page(session=Depends(require_session)):
+    with open("static/lobby.html") as f:
+        return HTMLResponse(f.read())
+
+
+@app.get("/game", response_class=HTMLResponse)
+async def game_page(session=Depends(require_session)):
+    with open("static/game.html") as f:
+        return HTMLResponse(f.read())
+
+
+@app.get("/leaderboard", response_class=HTMLResponse)
+async def leaderboard_page():
+    with open("static/leaderboard.html") as f:
+        return HTMLResponse(f.read())
+
+
+# ── Auth endpoints ─────────────────────────────────────────────────────────────
+
+class LoginRequest(BaseModel):
+    image_data: str  # Base64-encoded webcam frame
+
+
+@app.post("/api/login")
+async def login(req: LoginRequest):
+    db_images = await mongo.get_all_images()
+    if not db_images:
+        raise HTTPException(status_code=503, detail="No profile images in database. Run scraper first.")
+
+    matched_uid = find_closest_match(req.image_data, db_images)
+    if matched_uid is None:
+        raise HTTPException(status_code=401, detail="Face not recognised. Please try again.")
+
+    user = mysql.get_user(matched_uid)
+    if not user:
+        raise HTTPException(status_code=401, detail="User record not found in database.")
+
+    token = create_session(matched_uid, user["name"])
+    mysql.set_online(matched_uid, True)
+    await wm.broadcast_lobby_update()
+
+    resp = JSONResponse({"uid": matched_uid, "name": user["name"]})
+    resp.set_cookie("arena_session", token, httponly=True, samesite="lax", max_age=60 * 60 * 8)
+    return resp
+
+
+@app.post("/api/logout")
+async def logout(arena_session: str = Cookie(default=None), session=Depends(require_session)):
+    uid = session["uid"]
+    mysql.set_online(uid, False)
+    delete_session(arena_session)
+    await wm.broadcast_lobby_update()
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie("arena_session")
+    return resp
+
+
+@app.get("/api/me")
+async def me(session=Depends(require_session)):
+    return session
+
+
+@app.get("/api/leaderboard")
+async def leaderboard():
+    return mysql.get_leaderboard()
+
+
+# ── Lobby WebSocket ────────────────────────────────────────────────────────────
+
+@app.websocket("/ws/lobby")
+async def ws_lobby(websocket: WebSocket, arena_session: str = Cookie(default=None)):
+    if not arena_session:
+        await websocket.close(code=4001)
+        return
+    s = get_session(arena_session)
+    if not s:
+        await websocket.close(code=4001)
+        return
+
+    uid = s["uid"]
+    await websocket.accept()
+    await wm.lobby_connect(uid, websocket)
+
+    try:
+        while True:
+            msg = json.loads(await websocket.receive_text())
+            mtype = msg.get("type")
+
+            if mtype == "challenge":
+                target_uid = msg.get("target_uid")
+                if target_uid:
+                    await wm.send_challenge(uid, target_uid)
+
+            elif mtype == "challenge_response":
+                challenger_uid = msg.get("challenger_uid")
+                accepted = msg.get("accepted", False)
+                if challenger_uid:
+                    await wm.respond_challenge(uid, challenger_uid, accepted)
+
+    except WebSocketDisconnect:
+        await wm.lobby_disconnect(uid)
+
+
+# ── Game WebSocket ─────────────────────────────────────────────────────────────
+
+@app.websocket("/ws/game/{room_id}")
+async def ws_game(websocket: WebSocket, room_id: str, arena_session: str = Cookie(default=None)):
+    if not arena_session:
+        await websocket.close(code=4001)
+        return
+    s = get_session(arena_session)
+    if not s:
+        await websocket.close(code=4001)
+        return
+
+    uid = s["uid"]
+    await websocket.accept()
+    wm.room_connect(room_id, uid, websocket)
+
+    try:
+        while True:
+            msg = json.loads(await websocket.receive_text())
+            if msg.get("type") == "move":
+                cell = msg.get("cell")
+                if isinstance(cell, int) and 0 <= cell <= 8:
+                    await wm.handle_move(room_id, uid, cell)
+    except WebSocketDisconnect:
+        await wm.room_disconnect(room_id, uid)
+#!/usr/bin/env python3
+"""
+scraper.py  –  Phase 1: The Polyglot Harvester
+Reads batch_data.csv, scrapes profile images, and populates MySQL + MongoDB.
+
+Usage:
+    uv run python scraper.py
+    # or with env overrides:
+    MYSQL_HOST=localhost MONGO_URI=mongodb://localhost:27017 uv run python scraper.py
+"""
+
+import asyncio
+import base64
+import csv
+import os
+import sys
+import time
+
+import requests
+from motor.motor_asyncio import AsyncIOMotorClient
+
+# ── MySQL (sync) ───────────────────────────────────────────────────────────────
+import mysql.connector
+
+MYSQL_CONFIG = {
+    "host": os.getenv("MYSQL_HOST", "localhost"),
+    "port": int(os.getenv("MYSQL_PORT", "3306")),
+    "user": os.getenv("MYSQL_USER", "root"),
+    "password": os.getenv("MYSQL_PASSWORD", "password"),
+    "database": os.getenv("MYSQL_DB", "arena"),
+    "autocommit": True,
+}
+
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+MONGO_DB  = os.getenv("MONGO_DB",  "arena_images")
+
+BATCH_CSV = os.getenv("BATCH_CSV", "batch_data.csv")
+REQUEST_TIMEOUT = 10  # seconds
+
+
+# ── MySQL bootstrap ────────────────────────────────────────────────────────────
+
+def init_mysql():
+    # First connect without db to create it if needed
+    cfg_no_db = {k: v for k, v in MYSQL_CONFIG.items() if k != "database"}
+    conn = mysql.connector.connect(**cfg_no_db)
+    cur = conn.cursor()
+    cur.execute(f"CREATE DATABASE IF NOT EXISTS `{MYSQL_CONFIG['database']}`")
+    cur.close()
+    conn.close()
+
+    conn = mysql.connector.connect(**MYSQL_CONFIG)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            uid         VARCHAR(20)  PRIMARY KEY,
+            name        VARCHAR(255) NOT NULL,
+            elo_rating  INT          NOT NULL DEFAULT 1200,
+            is_online   BOOLEAN      NOT NULL DEFAULT FALSE
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS matches (
+            id          INT AUTO_INCREMENT PRIMARY KEY,
+            uid_a       VARCHAR(20) NOT NULL,
+            uid_b       VARCHAR(20) NOT NULL,
+            winner_uid  VARCHAR(20),
+            outcome     ENUM('win','draw','forfeit') NOT NULL,
+            played_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (uid_a) REFERENCES users(uid),
+            FOREIGN KEY (uid_b) REFERENCES users(uid)
+        )
+    """)
+    cur.close()
+    conn.close()
+    print("[MySQL] Schema initialised.")
+
+
+def mysql_upsert_user(conn, uid: str, name: str):
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO users (uid, name) VALUES (%s, %s) "
+        "ON DUPLICATE KEY UPDATE name=VALUES(name)",
+        (uid, name),
+    )
+    cur.close()
+
+
+# ── Async MongoDB ──────────────────────────────────────────────────────────────
+
+async def mongo_upsert_image(col, uid: str, image_bytes: bytes):
+    b64 = base64.b64encode(image_bytes).decode()
+    await col.update_one(
+        {"uid": uid},
+        {"$set": {"uid": uid, "image": b64}},
+        upsert=True,
+    )
+
+
+# ── Main pipeline ──────────────────────────────────────────────────────────────
+
+async def run():
+    init_mysql()
+
+    mongo_client = AsyncIOMotorClient(MONGO_URI)
+    col = mongo_client[MONGO_DB]["profile_images"]
+
+    mysql_conn = mysql.connector.connect(**MYSQL_CONFIG)
+
+    ok_count = 0
+    fail_count = 0
+
+    with open(BATCH_CSV, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+
+    total = len(rows)
+    print(f"[Scraper] Processing {total} students…\n")
+
+    for i, row in enumerate(rows, 1):
+        uid  = row["uid"].strip()
+        name = row["name"].strip()
+        base_url = row["website_url"].strip()
+
+        # Normalise URL scheme
+        if not base_url.startswith("http"):
+            base_url = "https://" + base_url
+
+        img_url = f"{base_url}/images/pfp.jpg"
+        prefix  = f"[{i:>3}/{total}] {uid} ({name})"
+
+        try:
+            resp = requests.get(img_url, timeout=REQUEST_TIMEOUT)
+
+            if resp.status_code == 404:
+                print(f"{prefix}  →  404 Not Found – skipped")
+                fail_count += 1
+                continue
+
+            resp.raise_for_status()
+            image_bytes = resp.content
+
+            if len(image_bytes) < 100:
+                print(f"{prefix}  →  image too small ({len(image_bytes)} B) – skipped")
+                fail_count += 1
+                continue
+
+            # Persist to both stores concurrently
+            mysql_upsert_user(mysql_conn, uid, name)
+            await mongo_upsert_image(col, uid, image_bytes)
+
+            print(f"{prefix}  →  OK  ({len(image_bytes):,} B)")
+            ok_count += 1
+
+        except requests.exceptions.Timeout:
+            print(f"{prefix}  →  TIMEOUT – skipped")
+            fail_count += 1
+        except requests.exceptions.ConnectionError as e:
+            print(f"{prefix}  →  CONNECTION ERROR: {e} – skipped")
+            fail_count += 1
+        except requests.exceptions.HTTPError as e:
+            print(f"{prefix}  →  HTTP {e.response.status_code} – skipped")
+            fail_count += 1
+        except Exception as e:
+            print(f"{prefix}  →  UNEXPECTED ERROR: {e} – skipped")
+            fail_count += 1
+
+        # Small rate-limit courtesy pause
+        if i % 20 == 0:
+            await asyncio.sleep(0.5)
+
+    mysql_conn.close()
+    mongo_client.close()
+
+    print(f"\n[Scraper] Done. ✓ {ok_count} succeeded  ✗ {fail_count} failed  (total {total})")
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
+"""
+db/mysql_client.py
+Thin synchronous MySQL helper (mysql-connector-python).
+"""
+import mysql.connector
+from mysql.connector import pooling
+import os
+
+_pool: pooling.MySQLConnectionPool | None = None
+
+
+def get_pool() -> pooling.MySQLConnectionPool:
+    global _pool
+    if _pool is None:
+        _pool = pooling.MySQLConnectionPool(
+            pool_name="arena_pool",
+            pool_size=10,
+            host=os.getenv("MYSQL_HOST", "localhost"),
+            port=int(os.getenv("MYSQL_PORT", "3306")),
+            user=os.getenv("MYSQL_USER", "root"),
+            password=os.getenv("MYSQL_PASSWORD", "password"),
+            database=os.getenv("MYSQL_DB", "arena"),
+            autocommit=True,
+        )
+    return _pool
+
+
+def get_conn():
+    return get_pool().get_connection()
+
+
+# ── DDL ────────────────────────────────────────────────────────────────────────
+
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            uid         VARCHAR(20)  PRIMARY KEY,
+            name        VARCHAR(255) NOT NULL,
+            elo_rating  INT          NOT NULL DEFAULT 1200,
+            is_online   BOOLEAN      NOT NULL DEFAULT FALSE
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS matches (
+            id          INT AUTO_INCREMENT PRIMARY KEY,
+            uid_a       VARCHAR(20) NOT NULL,
+            uid_b       VARCHAR(20) NOT NULL,
+            winner_uid  VARCHAR(20),
+            outcome     ENUM('win','draw','forfeit') NOT NULL,
+            played_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (uid_a) REFERENCES users(uid),
+            FOREIGN KEY (uid_b) REFERENCES users(uid)
+        )
+    """)
+    cur.close()
+    conn.close()
+
+
+# ── Users ──────────────────────────────────────────────────────────────────────
+
+def upsert_user(uid: str, name: str):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO users (uid, name) VALUES (%s, %s) "
+        "ON DUPLICATE KEY UPDATE name=VALUES(name)",
+        (uid, name),
+    )
+    cur.close()
+    conn.close()
+
+
+def get_user(uid: str) -> dict | None:
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    cur.execute("SELECT * FROM users WHERE uid=%s", (uid,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return row
+
+
+def set_online(uid: str, online: bool):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET is_online=%s WHERE uid=%s", (online, uid))
+    cur.close()
+    conn.close()
+
+
+def get_online_users() -> list[dict]:
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    cur.execute("SELECT uid, name, elo_rating FROM users WHERE is_online=TRUE")
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return rows
+
+
+def get_leaderboard() -> list[dict]:
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    cur.execute("SELECT uid, name, elo_rating FROM users ORDER BY elo_rating DESC")
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return rows
+
+
+# ── Elo ────────────────────────────────────────────────────────────────────────
+
+def update_elo(uid_a: str, uid_b: str, outcome: str):
+    """
+    outcome: 'a_wins' | 'b_wins' | 'draw'
+    Uses each player's rating at the START of the match (snapshot).
+    """
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    cur.execute("SELECT uid, elo_rating FROM users WHERE uid IN (%s,%s)", (uid_a, uid_b))
+    rows = {r["uid"]: r["elo_rating"] for r in cur.fetchall()}
+
+    ra, rb = rows[uid_a], rows[uid_b]
+    K = 32
+
+    def expected(r_p, r_o):
+        return 1 / (1 + 10 ** ((r_o - r_p) / 400))
+
+    ea = expected(ra, rb)
+    eb = expected(rb, ra)
+
+    if outcome == "a_wins":
+        sa, sb = 1.0, 0.0
+        winner_uid = uid_a
+    elif outcome == "b_wins":
+        sa, sb = 0.0, 1.0
+        winner_uid = uid_b
+    else:  # draw
+        sa, sb = 0.5, 0.5
+        winner_uid = None
+
+    new_ra = round(ra + K * (sa - ea))
+    new_rb = round(rb + K * (sb - eb))
+
+    cur.execute("UPDATE users SET elo_rating=%s WHERE uid=%s", (new_ra, uid_a))
+    cur.execute("UPDATE users SET elo_rating=%s WHERE uid=%s", (new_rb, uid_b))
+
+    match_outcome = "win" if outcome != "draw" else "draw"
+    cur.execute(
+        "INSERT INTO matches (uid_a, uid_b, winner_uid, outcome) VALUES (%s,%s,%s,%s)",
+        (uid_a, uid_b, winner_uid, match_outcome),
+    )
+    cur.close()
+    conn.close()
+    return new_ra, new_rb
+"""
+db/mongo_client.py
+Async MongoDB helper via Motor for FastAPI.
+Images stored as Base64 strings keyed by uid.
+"""
+import base64
+import os
+
+from motor.motor_asyncio import AsyncIOMotorClient
+
+_client: AsyncIOMotorClient | None = None
+
+
+def get_client() -> AsyncIOMotorClient:
+    global _client
+    if _client is None:
+        uri = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+        _client = AsyncIOMotorClient(uri)
+    return _client
+
+
+def get_collection():
+    db_name = os.getenv("MONGO_DB", "arena_images")
+    return get_client()[db_name]["profile_images"]
+
+
+# ── Image helpers ──────────────────────────────────────────────────────────────
+
+async def upsert_image(uid: str, image_bytes: bytes):
+    col = get_collection()
+    b64 = base64.b64encode(image_bytes).decode()
+    await col.update_one(
+        {"uid": uid},
+        {"$set": {"uid": uid, "image": b64}},
+        upsert=True,
+    )
+
+
+async def get_all_images() -> dict[str, str]:
+    """Returns {uid: base64_string}"""
+    col = get_collection()
+    result = {}
+    async for doc in col.find({}, {"uid": 1, "image": 1, "_id": 0}):
+        result[doc["uid"]] = doc["image"]
+    return result
+
+
+async def get_image(uid: str) -> str | None:
+    col = get_collection()
+    doc = await col.find_one({"uid": uid}, {"image": 1, "_id": 0})
+    return doc["image"] if doc else None
+[project]
+name = "arena"
+version = "0.1.0"
+description = "CS6.201 Identity-Verified Multiplayer Arena"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.111.0",
+    "uvicorn[standard]>=0.29.0",
+    "python-multipart>=0.0.9",
+    "websockets>=12.0",
+    "motor>=3.4.0",
+    "pymongo>=4.7.0",
+    "mysql-connector-python>=8.4.0",
+    "requests>=2.31.0",
+    "python-jose[cryptography]>=3.3.0",
+    "itsdangerous>=2.1.2",
+    "starlette>=0.37.2",
+    "jinja2>=3.1.4",
+    "face-recognition>=1.3.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.3.0",
+    "aiofiles>=23.2.1",
+]
