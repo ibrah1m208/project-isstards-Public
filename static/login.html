@@ -160,15 +160,33 @@
   .btn:disabled { opacity: 0.3; cursor: not-allowed; }
 
   .footer { font-size: 0.55rem; color: var(--text-dim); opacity: 0.4; letter-spacing: 0.1em; }
+
+  .cam-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(0,0,0,0.75);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.7rem;
+    letter-spacing: 0.2em;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    opacity: 0;
+    transition: opacity 0.2s;
+    pointer-events: none;
+  }
+.cam-overlay.visible { opacity: 1; }
 </style>
 </head>
 <body>
 <div class="card">
   <div class="cam-panel">
     <div class="label">live feed</div>
-    <div class="cam-wrapper">
+<div class="cam-wrapper">
       <video id="video" autoplay playsinline muted></video>
       <canvas id="canvas"></canvas>
+      <div class="cam-overlay" id="camOverlay">authenticating…</div>
     </div>
     <div class="cam-status" id="camStatus">initialising camera…</div>
   </div>
@@ -247,6 +265,7 @@ async function authenticate() {
   const base64 = canvas.toDataURL('image/jpeg', 0.92).split(',')[1];
 
   btn.disabled = true;
+  document.getElementById('camOverlay').classList.add('visible');
   setStatus('scanning…');
   pg.className = 'progress active';
 
@@ -259,16 +278,19 @@ async function authenticate() {
     pg.className = 'progress done';
 
     if (resp.ok) {
+      document.getElementById('camOverlay').classList.remove('visible');
       const data = await resp.json();
       setStatus('identity confirmed — ' + data.name, 'ok');
       setTimeout(() => { window.location.href = '/lobby'; }, 1000);
     } else {
+      document.getElementById('camOverlay').classList.remove('visible');
       const err = await resp.json();
       setStatus('denied: ' + (err.detail || 'no match'), 'fail');
       btn.disabled = false;
       pg.className = 'progress';
     }
   } catch (e) {
+    document.getElementById('camOverlay').classList.remove('visible');
     setStatus('network error: ' + e.message, 'fail');
     btn.disabled = false;
     pg.className = 'progress';

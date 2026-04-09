@@ -20,4 +20,9 @@ dependencies = [
     "numpy>=1.26.0",
     "Pillow>=10.3.0",
     "aiofiles>=23.2.1",
+    "face-recognition-models",
+    "setuptools<72",
 ]
+
+[tool.uv.sources]
+face-recognition-models = { git = "https://github.com/ageitgey/face_recognition_models" }
