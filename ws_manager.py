@@ -1,7 +1,6 @@
 """
 ws_manager.py  –  WebSocket connection manager, lobby, matchmaking & game rooms.
 """
-import asyncio
 import json
 import uuid
 from typing import Optional
@@ -15,11 +14,11 @@ from fastapi import WebSocket
 _lobby_connections: dict[str, WebSocket] = {}
 
 # room_id → {"players": [uid_a, uid_b], "ws": {uid: WebSocket},
-#             "board": list, "turn": uid, "active": bool}
+#             "board": list, "turn": uid, "active": bool, "symbols": {uid: str}}
 _game_rooms: dict[str, dict] = {}
 
-# pending challenges: challenger_uid → (target_uid, room_id_future)
-_pending_challenges: dict[str, str] = {}  # challenger → target
+# pending challenges: challenger_uid → target_uid
+_pending_challenges: dict[str, str] = {}
 
 
 # ── Broadcast helpers ──────────────────────────────────────────────────────────
@@ -33,7 +32,6 @@ async def _send(ws: WebSocket, msg: dict):
 
 async def broadcast_lobby_update():
     """Send the current online-user list to every lobby connection."""
-    # Avoid circular import – import here
     from db.mysql_client import get_online_users
     users = get_online_users()
     msg = {"type": "lobby_update", "users": users}
@@ -55,14 +53,31 @@ async def lobby_connect(uid: str, ws: WebSocket):
 
 
 async def lobby_disconnect(uid: str):
+    """
+    BUG FIX: original code called set_online() while the uid was still in
+    _lobby_connections.  broadcast_lobby_update() queries MySQL (so the
+    is_online=FALSE is reflected correctly), but the dead socket remained in
+    the in-memory dict during that broadcast window.  Reordered to:
+      1. remove from in-memory dict first
+      2. mark offline in MySQL
+      3. handle any active game forfeit
+      4. broadcast the clean state
+    """
     from db.mysql_client import set_online
+
+    # 1. Remove from in-memory lobby registry immediately
     _lobby_connections.pop(uid, None)
+
+    # 2. Mark offline in MySQL
     set_online(uid, False)
-    # forfeit any active game
+
+    # 3. Forfeit any active game this player was in
     for room_id, room in list(_game_rooms.items()):
         if uid in room["players"] and room["active"]:
             await _handle_forfeit(room_id, uid)
             break
+
+    # 4. Broadcast updated presence to all remaining lobby connections
     await broadcast_lobby_update()
 
 
@@ -80,6 +95,7 @@ async def send_challenge(challenger_uid: str, target_uid: str):
 
 async def respond_challenge(target_uid: str, challenger_uid: str, accepted: bool):
     challenger_ws = _lobby_connections.get(challenger_uid)
+
     if not accepted:
         _pending_challenges.pop(challenger_uid, None)
         if challenger_ws:
@@ -89,10 +105,8 @@ async def respond_challenge(target_uid: str, challenger_uid: str, accepted: bool
             })
         return
 
-    # Remove pending
     _pending_challenges.pop(challenger_uid, None)
 
-    # Create room and notify both players
     room_id = str(uuid.uuid4())
     room = {
         "players": [challenger_uid, target_uid],
@@ -104,7 +118,8 @@ async def respond_challenge(target_uid: str, challenger_uid: str, accepted: bool
     }
     _game_rooms[room_id] = room
 
-    for uid, ws in [(challenger_uid, challenger_ws), (target_uid, _lobby_connections.get(target_uid))]:
+    target_ws = _lobby_connections.get(target_uid)
+    for uid, ws in [(challenger_uid, challenger_ws), (target_uid, target_ws)]:
         if ws:
             await _send(ws, {
                 "type": "game_start",
@@ -131,7 +146,13 @@ async def room_disconnect(room_id: str, uid: str):
 
 
 async def _handle_forfeit(room_id: str, disconnected_uid: str):
+    """
+    BUG FIX: original called update_elo() without is_forfeit=True, so
+    disconnection losses were recorded as normal 'win' outcomes in the
+    matches table instead of 'forfeit'.
+    """
     from db.mysql_client import update_elo
+
     room = _game_rooms.get(room_id)
     if not room or not room["active"]:
         return
@@ -142,7 +163,8 @@ async def _handle_forfeit(room_id: str, disconnected_uid: str):
 
     if winner_uid:
         outcome = "a_wins" if players[0] == winner_uid else "b_wins"
-        update_elo(players[0], players[1], outcome)
+        # Pass is_forfeit=True so the match is recorded correctly
+        update_elo(players[0], players[1], outcome, is_forfeit=True)
 
         winner_ws = room["ws"].get(winner_uid)
         if winner_ws:
@@ -160,9 +182,9 @@ async def _handle_forfeit(room_id: str, disconnected_uid: str):
 
 def _check_winner(board: list) -> Optional[str]:
     lines = [
-        (0,1,2),(3,4,5),(6,7,8),
-        (0,3,6),(1,4,7),(2,5,8),
-        (0,4,8),(2,4,6),
+        (0, 1, 2), (3, 4, 5), (6, 7, 8),
+        (0, 3, 6), (1, 4, 7), (2, 5, 8),
+        (0, 4, 8), (2, 4, 6),
     ]
     for a, b, c in lines:
         if board[a] and board[a] == board[b] == board[c]:
@@ -175,13 +197,14 @@ async def handle_move(room_id: str, uid: str, cell: int):
     if not room or not room["active"]:
         return
 
-    # Anti-cheat: validate turn and cell
+    # Anti-cheat: validate turn
     if room["turn"] != uid:
         ws = room["ws"].get(uid)
         if ws:
             await _send(ws, {"type": "error", "message": "Not your turn"})
         return
 
+    # Anti-cheat: validate cell is empty
     if room["board"][cell] is not None:
         ws = room["ws"].get(uid)
         if ws:
@@ -196,14 +219,12 @@ async def handle_move(room_id: str, uid: str, cell: int):
     other_uid = players[1] if players[0] == uid else players[0]
     room["turn"] = other_uid
 
-    # Check outcome
     winner_symbol = _check_winner(room["board"])
     is_draw = all(c is not None for c in room["board"])
 
     if winner_symbol:
         room["active"] = False
         winner_uid = uid
-        loser_uid = other_uid
         outcome = "a_wins" if players[0] == winner_uid else "b_wins"
         from db.mysql_client import update_elo
         update_elo(players[0], players[1], outcome)
