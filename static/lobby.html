@@ -194,8 +194,8 @@
     cursor: pointer; text-transform: uppercase;
     transition: color 0.1s, border-color 0.1s;
   }
-  .btn-modal.accept:hover { color: var(--green); border-color: var(--green); }
-  .btn-modal.decline:hover { color: var(--red); border-color: var(--red); }
+  .btn-modal.accept:hover  { color: var(--green); border-color: var(--green); }
+  .btn-modal.decline:hover { color: var(--red);   border-color: var(--red); }
 
   /* Toast */
   .toast {
@@ -262,9 +262,14 @@
 <div class="modal-bg" id="challengeModal">
   <div class="modal">
     <div class="modal-title">match challenge</div>
+    <!--
+      BUG E FIX: challengerName is now populated with the human name
+      (from msg.from_name), not the raw UID (from msg.from_uid).
+      The server now includes from_name in the challenge_request message.
+    -->
     <div class="modal-body"><strong id="challengerName">—</strong> has challenged you.<br>Do you accept?</div>
     <div class="modal-actions">
-      <button class="btn-modal accept" onclick="respondChallenge(true)">accept</button>
+      <button class="btn-modal accept"  onclick="respondChallenge(true)">accept</button>
       <button class="btn-modal decline" onclick="respondChallenge(false)">decline</button>
     </div>
   </div>
@@ -283,30 +288,36 @@ function showToast(msg) {
 }
 
 function initials(name) {
-  return name.split(' ').slice(0,2).map(w => w[0]).join('').toUpperCase();
+  return name.split(' ').slice(0, 2).map(w => w[0]).join('').toUpperCase();
 }
 
 async function loadMe() {
   const resp = await fetch('/api/me');
   if (!resp.ok) { window.location.href = '/'; return; }
   const data = await resp.json();
-  myUid = data.uid; myName = data.name;
+  myUid = data.uid;
+  myName = data.name;
   document.getElementById('myName').textContent = myName;
-  document.getElementById('myUid').textContent = myUid;
+  document.getElementById('myUid').textContent  = myUid;
 }
 
 function renderPlayers(users) {
   document.getElementById('onlineCount').textContent = users.length;
-  document.getElementById('playerCount').textContent = users.length + ' player' + (users.length !== 1 ? 's' : '');
+  document.getElementById('playerCount').textContent =
+    users.length + ' player' + (users.length !== 1 ? 's' : '');
+
   const me = users.find(u => u.uid === myUid);
   if (me) document.getElementById('myElo').textContent = me.elo_rating;
 
   const grid = document.getElementById('playersGrid');
-  if (users.length === 0) { grid.innerHTML = '<div class="empty">no players online</div>'; return; }
+  if (users.length === 0) {
+    grid.innerHTML = '<div class="empty">no players online</div>';
+    return;
+  }
 
   grid.innerHTML = users.map(u => {
     const isSelf = u.uid === myUid;
-    return `<div class="player-card ${isSelf ? 'self' : ''}" ${!isSelf ? `onclick="challenge('${u.uid}','${u.name.replace(/'/g,"\\'")}')"` : ''}>
+    return `<div class="player-card ${isSelf ? 'self' : ''}" ${!isSelf ? `onclick="challenge('${u.uid}','${u.name.replace(/'/g, "\\'")}')"` : ''}>
       <div class="p-avatar">${initials(u.name)}</div>
       <div class="p-name">${u.name}</div>
       <div class="p-uid">${u.uid}</div>
@@ -326,19 +337,26 @@ function challenge(uid, name) {
 function respondChallenge(accepted) {
   document.getElementById('challengeModal').classList.remove('visible');
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'challenge_response', challenger_uid: pendingChallengerUid, accepted }));
+    ws.send(JSON.stringify({
+      type: 'challenge_response',
+      challenger_uid: pendingChallengerUid,
+      accepted,
+    }));
   }
   pendingChallengerUid = null;
 }
 
 function connectWS() {
   ws = new WebSocket(`ws://${location.host}/ws/lobby`);
+
   ws.onmessage = e => {
     const msg = JSON.parse(e.data);
-    if (msg.type === 'lobby_update') renderPlayers(msg.users);
-    else if (msg.type === 'challenge_request') {
+    if (msg.type === 'lobby_update') {
+      renderPlayers(msg.users);
+    } else if (msg.type === 'challenge_request') {
       pendingChallengerUid = msg.from_uid;
-      document.getElementById('challengerName').textContent = msg.from_uid;
+      // BUG E FIX: use from_name (human name) instead of from_uid (raw ID)
+      document.getElementById('challengerName').textContent = msg.from_name || msg.from_uid;
       document.getElementById('challengeModal').classList.add('visible');
     } else if (msg.type === 'challenge_declined') {
       showToast(msg.by_uid + ' declined your challenge');
@@ -347,6 +365,7 @@ function connectWS() {
       window.location.href = '/game';
     }
   };
+
   ws.onclose = () => setTimeout(connectWS, 2000);
 }
 

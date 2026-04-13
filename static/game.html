@@ -241,16 +241,22 @@ async function init() {
   const me = await meResp.json();
   myUid = me.uid;
 
-  document.getElementById('myNameEl').textContent = me.name || myUid;
-  document.getElementById('myUidEl').textContent = myUid;
+  // ── Populate "you" panel ──────────────────────────────────────────────────
+  // BUG C + D FIX: game_start now carries my_name, my_elo, opponent_name,
+  // opponent_elo. Use those values; fall back gracefully if missing.
+  document.getElementById('myNameEl').textContent  = gameInfo.my_name      || me.name || myUid;
+  document.getElementById('myUidEl').textContent   = myUid;
+  document.getElementById('myEloEl').textContent   = gameInfo.my_elo       ?? me.elo_rating ?? '—';
+
+  // ── Populate "opponent" panel ─────────────────────────────────────────────
+  document.getElementById('oppNameEl').textContent = gameInfo.opponent_name || gameInfo.opponent_uid;
+  document.getElementById('oppUidEl').textContent  = gameInfo.opponent_uid;
+  document.getElementById('oppEloEl').textContent  = gameInfo.opponent_elo  ?? '—';
 
   mySymbol = gameInfo.symbol;
   const oppSymbol = mySymbol === 'X' ? 'O' : 'X';
-
-  document.getElementById('mySymbolEl').textContent = mySymbol;
+  document.getElementById('mySymbolEl').textContent  = mySymbol;
   document.getElementById('oppSymbolEl').textContent = oppSymbol;
-  document.getElementById('oppUidEl').textContent = gameInfo.opponent_uid;
-  document.getElementById('oppNameEl').textContent = gameInfo.opponent_uid;
 
   buildBoard();
   setTurn(gameInfo.your_turn);
@@ -290,12 +296,12 @@ function setTurn(mine) {
 
   document.getElementById('mySymbolEl').classList.toggle('active', mine);
   document.getElementById('oppSymbolEl').classList.toggle('active', !mine);
-  document.getElementById('myTurnBox').textContent = mine ? '▶ your turn' : 'waiting…';
-  document.getElementById('myTurnBox').className = 'turn-box' + (mine ? ' active' : '');
+  document.getElementById('myTurnBox').textContent  = mine  ? '▶ your turn'  : 'waiting…';
+  document.getElementById('myTurnBox').className    = 'turn-box' + (mine  ? ' active' : '');
   document.getElementById('oppTurnBox').textContent = !mine ? '▶ their turn' : 'waiting…';
-  document.getElementById('oppTurnBox').className = 'turn-box' + (!mine ? ' active' : '');
-  document.getElementById('gameStatus').textContent = mine ? 'your move' : "opponent's move";
-  document.getElementById('gameStatus').className = 'game-status' + (mine ? ' active' : '');
+  document.getElementById('oppTurnBox').className   = 'turn-box' + (!mine ? ' active' : '');
+  document.getElementById('gameStatus').textContent = mine  ? 'your move'    : "opponent's move";
+  document.getElementById('gameStatus').className   = 'game-status' + (mine ? ' active' : '');
 }
 
 function makeMove(idx) {
@@ -352,8 +358,8 @@ function showGameOver(msg) {
     sub = msg.reason === 'opponent_disconnected' ? 'you disconnected' : 'better luck next time';
   }
   document.getElementById('resultTitle').textContent = title;
-  document.getElementById('resultTitle').className = 'result-title ' + cls;
-  document.getElementById('resultSub').textContent = sub;
+  document.getElementById('resultTitle').className   = 'result-title ' + cls;
+  document.getElementById('resultSub').textContent   = sub;
   document.getElementById('overlay').classList.add('visible');
   ws.close();
 }

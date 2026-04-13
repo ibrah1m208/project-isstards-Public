@@ -2,7 +2,7 @@
 main.py  –  FastAPI entry point for the Identity-Verified Multiplayer Arena.
 
 Start with:
-    uv run uvicorn main:app --reload --host 0.0.0.0 --port 8000
+    uv run uvicorn main:app --reload --host 0.0.0.0 --port 6767
 """
 
 import json
@@ -15,11 +15,10 @@ from fastapi import (
     Depends,
     FastAPI,
     HTTPException,
-    Request,
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -39,7 +38,6 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="CS6.201 Arena", lifespan=lifespan)
-
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
@@ -90,7 +88,10 @@ class LoginRequest(BaseModel):
 async def login(req: LoginRequest):
     db_images = await mongo.get_all_images()
     if not db_images:
-        raise HTTPException(status_code=503, detail="No profile images in database. Run scraper first.")
+        raise HTTPException(
+            status_code=503,
+            detail="No profile images in database. Run scraper first.",
+        )
 
     matched_uid = find_closest_match(req.image_data, db_images)
     if matched_uid is None:
@@ -105,16 +106,36 @@ async def login(req: LoginRequest):
     await wm.broadcast_lobby_update()
 
     resp = JSONResponse({"uid": matched_uid, "name": user["name"]})
-    resp.set_cookie("arena_session", token, httponly=True, samesite="lax", max_age=60 * 60 * 8)
+    resp.set_cookie(
+        "arena_session", token,
+        httponly=True, samesite="lax", max_age=60 * 60 * 8,
+    )
     return resp
 
 
 @app.post("/api/logout")
-async def logout(arena_session: str = Cookie(default=None), session=Depends(require_session)):
+async def logout(
+    arena_session: str = Cookie(default=None),
+    session=Depends(require_session),
+):
+    """
+    BUG F FIX: previous version only called mysql.set_online() and
+    broadcast_lobby_update(), leaving game rooms alive and the uid
+    present in _lobby_connections indefinitely.
+    Now calls wm.cleanup_user() which forfeits any active game and
+    removes the user from all in-memory registries before marking
+    them offline in MySQL.
+    """
     uid = session["uid"]
+
+    # Clean up WebSocket state (forfeit game if active, remove from lobby dict)
+    await wm.cleanup_user(uid)
+
+    # Mark offline in DB and invalidate session
     mysql.set_online(uid, False)
     delete_session(arena_session)
     await wm.broadcast_lobby_update()
+
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("arena_session")
     return resp
@@ -122,7 +143,13 @@ async def logout(arena_session: str = Cookie(default=None), session=Depends(requ
 
 @app.get("/api/me")
 async def me(session=Depends(require_session)):
-    return session
+    """Return session info with current ELO from MySQL."""
+    user = mysql.get_user(session["uid"])
+    return {
+        "uid":        session["uid"],
+        "name":       session["name"],
+        "elo_rating": user["elo_rating"] if user else 1200,
+    }
 
 
 @app.get("/api/leaderboard")
@@ -133,7 +160,10 @@ async def leaderboard():
 # ── Lobby WebSocket ────────────────────────────────────────────────────────────
 
 @app.websocket("/ws/lobby")
-async def ws_lobby(websocket: WebSocket, arena_session: str = Cookie(default=None)):
+async def ws_lobby(
+    websocket: WebSocket,
+    arena_session: str = Cookie(default=None),
+):
     if not arena_session:
         await websocket.close(code=4001)
         return
@@ -169,7 +199,11 @@ async def ws_lobby(websocket: WebSocket, arena_session: str = Cookie(default=Non
 # ── Game WebSocket ─────────────────────────────────────────────────────────────
 
 @app.websocket("/ws/game/{room_id}")
-async def ws_game(websocket: WebSocket, room_id: str, arena_session: str = Cookie(default=None)):
+async def ws_game(
+    websocket: WebSocket,
+    room_id: str,
+    arena_session: str = Cookie(default=None),
+):
     if not arena_session:
         await websocket.close(code=4001)
         return

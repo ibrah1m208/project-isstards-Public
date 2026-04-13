@@ -54,46 +54,76 @@ async def lobby_connect(uid: str, ws: WebSocket):
 
 async def lobby_disconnect(uid: str):
     """
-    BUG FIX: original code called set_online() while the uid was still in
-    _lobby_connections.  broadcast_lobby_update() queries MySQL (so the
-    is_online=FALSE is reflected correctly), but the dead socket remained in
-    the in-memory dict during that broadcast window.  Reordered to:
-      1. remove from in-memory dict first
-      2. mark offline in MySQL
-      3. handle any active game forfeit
-      4. broadcast the clean state
-    """
-    from db.mysql_client import set_online
+    Called when the lobby WebSocket closes.
 
-    # 1. Remove from in-memory lobby registry immediately
+    BUG A FIX: The previous version called _handle_forfeit() here.
+    That was wrong — navigating from the lobby page to the game page
+    closes the lobby WebSocket, which triggered a forfeit of the game
+    that was JUST created (before the player even loaded game.html).
+    Forfeit handling belongs exclusively in room_disconnect().
+
+    BUG B FIX (partial): Don't mark the player offline if they are in
+    an active game room — they've just navigated away from lobby to play.
+    They will be marked offline by room_disconnect() when the game WS closes.
+    """
     _lobby_connections.pop(uid, None)
 
-    # 2. Mark offline in MySQL
-    set_online(uid, False)
+    # Only mark offline if the player is NOT in the middle of an active game.
+    # If they ARE in a game, the game's room_disconnect() will set them offline.
+    in_active_game = any(
+        uid in room["players"] and room["active"]
+        for room in _game_rooms.values()
+    )
+    if not in_active_game:
+        from db.mysql_client import set_online
+        set_online(uid, False)
 
-    # 3. Forfeit any active game this player was in
+    await broadcast_lobby_update()
+
+
+# ── Explicit user cleanup (called from logout) ─────────────────────────────────
+
+async def cleanup_user(uid: str):
+    """
+    BUG F FIX: logout() needs to clean up WS state in addition to the DB.
+    Forfeit any active game, remove from lobby registry, mark offline, broadcast.
+    """
+    # Forfeit any active game
     for room_id, room in list(_game_rooms.items()):
         if uid in room["players"] and room["active"]:
             await _handle_forfeit(room_id, uid)
             break
 
-    # 4. Broadcast updated presence to all remaining lobby connections
-    await broadcast_lobby_update()
+    # Remove from lobby
+    _lobby_connections.pop(uid, None)
 
 
 # ── Challenge / matchmaking ────────────────────────────────────────────────────
 
 async def send_challenge(challenger_uid: str, target_uid: str):
+    """
+    BUG E FIX: challenge_request now includes from_name so the lobby
+    modal can display a human name instead of a raw UID.
+    """
     _pending_challenges[challenger_uid] = target_uid
     target_ws = _lobby_connections.get(target_uid)
     if target_ws:
+        from db.mysql_client import get_user
+        challenger = get_user(challenger_uid)
+        from_name = challenger["name"] if challenger else challenger_uid
         await _send(target_ws, {
             "type": "challenge_request",
             "from_uid": challenger_uid,
+            "from_name": from_name,
         })
 
 
 async def respond_challenge(target_uid: str, challenger_uid: str, accepted: bool):
+    """
+    BUG C + D FIX: game_start now includes opponent_name, my_elo, and
+    opponent_elo so the game page can display human names and live ELO
+    values instead of raw UIDs and dashes.
+    """
     challenger_ws = _lobby_connections.get(challenger_uid)
 
     if not accepted:
@@ -106,6 +136,15 @@ async def respond_challenge(target_uid: str, challenger_uid: str, accepted: bool
         return
 
     _pending_challenges.pop(challenger_uid, None)
+
+    # Look up both players' names and ELOs for the game_start payload
+    from db.mysql_client import get_user
+    challenger_row = get_user(challenger_uid) or {}
+    target_row     = get_user(target_uid)     or {}
+    challenger_name = challenger_row.get("name", challenger_uid)
+    target_name     = target_row.get("name",     target_uid)
+    challenger_elo  = challenger_row.get("elo_rating", 1200)
+    target_elo      = target_row.get("elo_rating",     1200)
 
     room_id = str(uuid.uuid4())
     room = {
@@ -121,12 +160,22 @@ async def respond_challenge(target_uid: str, challenger_uid: str, accepted: bool
     target_ws = _lobby_connections.get(target_uid)
     for uid, ws in [(challenger_uid, challenger_ws), (target_uid, target_ws)]:
         if ws:
+            is_challenger = (uid == challenger_uid)
+            my_name       = challenger_name  if is_challenger else target_name
+            opp_uid       = target_uid       if is_challenger else challenger_uid
+            opp_name      = target_name      if is_challenger else challenger_name
+            my_elo        = challenger_elo   if is_challenger else target_elo
+            opp_elo       = target_elo       if is_challenger else challenger_elo
             await _send(ws, {
-                "type": "game_start",
-                "room_id": room_id,
-                "symbol": room["symbols"][uid],
-                "opponent_uid": target_uid if uid == challenger_uid else challenger_uid,
-                "your_turn": uid == challenger_uid,
+                "type":         "game_start",
+                "room_id":      room_id,
+                "symbol":       room["symbols"][uid],
+                "my_name":      my_name,
+                "opponent_uid": opp_uid,
+                "opponent_name": opp_name,
+                "my_elo":       my_elo,
+                "opponent_elo": opp_elo,
+                "your_turn":    is_challenger,
             })
 
 
@@ -138,19 +187,26 @@ def room_connect(room_id: str, uid: str, ws: WebSocket):
 
 
 async def room_disconnect(room_id: str, uid: str):
-    if room_id not in _game_rooms:
-        return
-    room = _game_rooms[room_id]
-    if room["active"]:
+    """
+    BUG A FIX (continued): this is now the ONLY place forfeits happen.
+    BUG B FIX (continued): marks the player offline and broadcasts
+    whenever the game WS closes and they are not in the lobby.
+    """
+    room = _game_rooms.get(room_id)
+
+    if room and room["active"]:
         await _handle_forfeit(room_id, uid)
+    # If room is gone (game ended normally via handle_move), no forfeit needed.
+
+    # Mark offline if the player is no longer in the lobby.
+    # (They'll come back online when they reconnect to /ws/lobby.)
+    if uid not in _lobby_connections:
+        from db.mysql_client import set_online
+        set_online(uid, False)
+        await broadcast_lobby_update()
 
 
 async def _handle_forfeit(room_id: str, disconnected_uid: str):
-    """
-    BUG FIX: original called update_elo() without is_forfeit=True, so
-    disconnection losses were recorded as normal 'win' outcomes in the
-    matches table instead of 'forfeit'.
-    """
     from db.mysql_client import update_elo
 
     room = _game_rooms.get(room_id)
@@ -163,7 +219,6 @@ async def _handle_forfeit(room_id: str, disconnected_uid: str):
 
     if winner_uid:
         outcome = "a_wins" if players[0] == winner_uid else "b_wins"
-        # Pass is_forfeit=True so the match is recorded correctly
         update_elo(players[0], players[1], outcome, is_forfeit=True)
 
         winner_ws = room["ws"].get(winner_uid)
@@ -251,7 +306,6 @@ async def handle_move(room_id: str, uid: str, cell: int):
             "turn": room["turn"],
         }
 
-    # Broadcast to both players in the room
     for p_uid in players:
         ws = room["ws"].get(p_uid)
         if ws:
