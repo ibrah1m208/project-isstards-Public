@@ -28,13 +28,16 @@ from session import create_session, delete_session, get_session
 import ws_manager as wm
 
 sys.path.insert(0, os.path.dirname(__file__))
-from facial_recognition_module import find_closest_match
+from facial_recognition_module import find_closest_match, build_encodings_cache
+_encodings_cache: dict = {}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _encodings_cache
     mysql.init_db()
     yield
+
 
 
 app = FastAPI(title="CS6.201 Arena", lifespan=lifespan)
@@ -86,14 +89,12 @@ class LoginRequest(BaseModel):
 
 @app.post("/api/login")
 async def login(req: LoginRequest):
-    db_images = await mongo.get_all_images()
-    if not db_images:
-        raise HTTPException(
-            status_code=503,
-            detail="No profile images in database. Run scraper first.",
-        )
-
-    matched_uid = find_closest_match(req.image_data, db_images)
+    global _encodings_cache
+    if not _encodings_cache:
+        db_images = await mongo.get_all_images()
+        _encodings_cache = build_encodings_cache(db_images)
+    
+    matched_uid = find_closest_match(req.image_data, _encodings_cache)
     if matched_uid is None:
         raise HTTPException(status_code=401, detail="Face not recognised. Please try again.")
 
@@ -111,7 +112,6 @@ async def login(req: LoginRequest):
         httponly=True, samesite="lax", max_age=60 * 60 * 8,
     )
     return resp
-
 
 @app.post("/api/logout")
 async def logout(
