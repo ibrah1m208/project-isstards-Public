@@ -17,6 +17,8 @@
     --gold: #c9a84c;
     --silver: #888;
     --bronze: #7d5c3a;
+    --green: #27ae60;
+    --red: #c0392b;
   }
 
   html, body {
@@ -119,10 +121,12 @@
 
   .r-name { font-size: 0.7rem; color: var(--text); }
   .r-uid  { font-size: 0.55rem; color: var(--text-dim); }
+  
+  /* Status styling: Red for offline, Green for online */
   .r-status { font-size: 0.6rem; color: var(--red); }
   .r-status::before { content: '● '; }
   .r-status.on { color: var(--green); }
-  .r-status.on::before { content: '● '; color: #27ae60; }
+  
   .r-elo { font-size: 1rem; color: var(--text); text-align: right; }
 
   .loading { text-align: center; padding: 40px; color: var(--text-dim); font-size: 0.65rem; }
