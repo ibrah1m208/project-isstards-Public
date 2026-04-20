@@ -3,6 +3,7 @@ ws_manager.py  –  WebSocket connection manager, lobby, matchmaking & game room
 """
 import json
 import uuid
+import asyncio
 from typing import Optional
 
 from fastapi import WebSocket
@@ -49,24 +50,28 @@ async def broadcast_lobby_update():
 
 async def lobby_connect(uid: str, ws: WebSocket):
     _lobby_connections[uid] = ws
+    
+    # FIX: Tell the database this user is back online before we broadcast!
+    # This solves the "Leaderboard -> Lobby" missing player bug.
+    from db.mysql_client import set_online
+    set_online(uid, True)
+    
     await broadcast_lobby_update()
 
 
 async def lobby_disconnect(uid: str):
     """
     Called when the lobby WebSocket closes.
-
-    BUG A FIX: The previous version called _handle_forfeit() here.
-    That was wrong — navigating from the lobby page to the game page
-    closes the lobby WebSocket, which triggered a forfeit of the game
-    that was JUST created (before the player even loaded game.html).
-    Forfeit handling belongs exclusively in room_disconnect().
-
-    BUG B FIX (partial): Don't mark the player offline if they are in
-    an active game room — they've just navigated away from lobby to play.
-    They will be marked offline by room_disconnect() when the game WS closes.
+    Includes a 2-second debounce to prevent flickering on page refresh.
     """
     _lobby_connections.pop(uid, None)
+
+    # Wait 2 seconds to see if this is just a page refresh
+    await asyncio.sleep(2)
+    
+    # If the user's WebSocket reconnected during the delay, abort the disconnect!
+    if uid in _lobby_connections:
+        return
 
     # Only mark offline if the player is NOT in the middle of an active game.
     # If they ARE in a game, the game's room_disconnect() will set them offline.
@@ -74,10 +79,12 @@ async def lobby_disconnect(uid: str):
         uid in room["players"] and room["active"]
         for room in _game_rooms.values()
     )
+    
     if not in_active_game:
         from db.mysql_client import set_online
         set_online(uid, False)
-
+        
+    # Broadcast update regardless so the lobby reflects the final state
     await broadcast_lobby_update()
 
 
