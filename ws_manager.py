@@ -208,11 +208,11 @@ async def _handle_forfeit(room_id: str, disconnected_uid: str):
         winner_ws = room["ws"].get(winner_uid)
         if winner_ws:
             await _send(winner_ws, {
-                "type": "game_over",
-                "result": "win",
-                "reason": "opponent_disconnected",
-                "winner_uid": winner_uid,
-            })
+            "type": "game_over",
+            "result": "win",
+            "reason": "opponent_disconnected",
+            "winner_uid": winner_uid,
+        })
 
     _game_rooms.pop(room_id, None)
     await broadcast_lobby_update()

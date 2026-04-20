@@ -342,6 +342,8 @@ function connectWS() {
     if (gameActive) {
       document.getElementById('connBanner').classList.add('show');
       setTimeout(connectWS, 2000);
+    } else{
+      document.getElementById('connBanner').classList.remove('show');
     }
   };
 }
@@ -365,12 +367,17 @@ function showGameOver(msg) {
 }
 
 function leaveGame() {
+  gameActive = false;
   sessionStorage.removeItem('gameInfo');
+  if(ws) ws.close();
   window.location.href = '/lobby';
 }
 
 window.addEventListener('load', init);
-window.addEventListener('beforeunload', () => { if (ws) ws.close(); });
+window.addEventListener('beforeunload', () => {
+  gameActive = false;
+  if (ws) ws.close();
+});
 </script>
 </body>
 </html>

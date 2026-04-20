@@ -280,13 +280,24 @@
 <div class="toast" id="toast"></div>
 
 <script>
+const playerMap = {};
 let myUid = null, myName = null, ws = null, pendingChallengerUid = null;
+document.getElementById('playersGrid').addEventListener('click', e => {
+  const card = e.target.closest('.player-card');
+  if (!card || card.classList.contains('self') || card.classList.contains('playing')) return;
 
+  const u = playerMap[card.dataset.uid];
+  if (u) challenge(u.uid, u.name);
+});
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
   setTimeout(() => el.classList.remove('show'), 3000);
+}
+
+function esc(str) {
+  return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function initials(name) {
@@ -304,11 +315,12 @@ async function loadMe() {
 }
 
 function renderPlayers(users) {
+  for (const k in playerMap) delete playerMap[k];
   document.getElementById('onlineCount').textContent = users.length;
   document.getElementById('playerCount').textContent =
     users.length + ' player' + (users.length !== 1 ? 's' : '');
 
-  const me = users.find(u => u.uid === myUid);
+const me = users.find(u => u.uid === myUid);
   if (me) document.getElementById('myElo').textContent = me.elo_rating;
 
   const grid = document.getElementById('playersGrid');
@@ -318,7 +330,8 @@ function renderPlayers(users) {
   }
 
   grid.innerHTML = users.map(u => {
-    const isSelf = u.uid === myUid;
+    playerMap[u.uid] = u;
+    const isSelf = esc(u.uid) === myUid;
     const isPlaying = u.is_playing; // Pull the new backend flag
     
     let cardClass = 'player-card';
@@ -336,12 +349,11 @@ function renderPlayers(users) {
     }
 
     // Only add the click event if they are not self AND not playing
-    const onClick = (!isSelf && !isPlaying) ? `onclick="challenge('${u.uid}','${u.name.replace(/'/g, "\\'")}')"` : '';
 
-    return `<div class="${cardClass}" ${onClick}>
-      <div class="p-avatar">${initials(u.name)}</div>
-      <div class="p-name">${u.name}</div>
-      <div class="p-uid">${u.uid}</div>
+    return `<div class="${cardClass}" data-uid="${esc(u.uid)}">
+      <div class="p-avatar">${initials(esc(u.name))}</div>
+      <div class="p-name">${esc(u.name)}</div>
+      <div class="p-uid">${esc(u.uid)}</div>
       <div class="p-elo">${u.elo_rating}</div>
       <div class="p-elo-lbl">ELO</div>
       ${hintHtml}

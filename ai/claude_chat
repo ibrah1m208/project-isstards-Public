@@ -1,0 +1,2 @@
+sudo dnf install firefox
+firefox --private-window https://claude.ai/share/ac4dbfbc-da06-4f95-bbe4-3bc8b2d09a00
