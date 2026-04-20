@@ -119,7 +119,9 @@
 
   .r-name { font-size: 0.7rem; color: var(--text); }
   .r-uid  { font-size: 0.55rem; color: var(--text-dim); }
-  .r-status { font-size: 0.6rem; color: var(--text-dim); }
+  .r-status { font-size: 0.6rem; color: var(--red); }
+  .r-status::before { content: '● '; }
+  .r-status.on { color: var(--green); }
   .r-status.on::before { content: '● '; color: #27ae60; }
   .r-elo { font-size: 1rem; color: var(--text); text-align: right; }
 
