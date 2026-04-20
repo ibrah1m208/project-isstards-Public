@@ -143,11 +143,15 @@
     cursor: pointer;
     transition: border-color 0.1s, background 0.1s;
   }
-  .player-card:hover:not(.self) {
+  .player-card:hover:not(.self):not(.playing) {
     border-color: #555;
     background: #1e1e1e;
   }
   .player-card.self { cursor: default; opacity: 0.45; }
+  
+  /* Playing state locks out interaction and dims the card */
+  .player-card.playing { cursor: not-allowed; opacity: 0.5; }
+  .player-card.playing:hover { border-color: var(--border); background: var(--bg3); }
 
   .p-avatar {
     width: 28px; height: 28px;
@@ -161,7 +165,10 @@
   .p-elo  { font-size: 1rem; color: var(--text); line-height: 1; }
   .p-elo-lbl { font-size: 0.5rem; color: var(--text-dim); letter-spacing: 0.1em; }
   .p-hint { font-size: 0.55rem; color: var(--text-dim); margin-top: 8px; opacity: 0; transition: opacity 0.1s; }
-  .player-card:not(.self):hover .p-hint { opacity: 1; }
+  
+  /* Show challenge text on hover, but make IN GAME tag always visible and yellow */
+  .player-card:not(.self):hover .p-hint:not(.playing-tag) { opacity: 1; }
+  .p-hint.playing-tag { opacity: 1; color: #c9a84c; font-weight: bold; }
 
   .empty { grid-column: 1/-1; text-align: center; padding: 48px; color: var(--text-dim); font-size: 0.7rem; }
 
@@ -262,11 +269,6 @@
 <div class="modal-bg" id="challengeModal">
   <div class="modal">
     <div class="modal-title">match challenge</div>
-    <!--
-      BUG E FIX: challengerName is now populated with the human name
-      (from msg.from_name), not the raw UID (from msg.from_uid).
-      The server now includes from_name in the challenge_request message.
-    -->
     <div class="modal-body"><strong id="challengerName">—</strong> has challenged you.<br>Do you accept?</div>
     <div class="modal-actions">
       <button class="btn-modal accept"  onclick="respondChallenge(true)">accept</button>
@@ -317,13 +319,32 @@ function renderPlayers(users) {
 
   grid.innerHTML = users.map(u => {
     const isSelf = u.uid === myUid;
-    return `<div class="player-card ${isSelf ? 'self' : ''}" ${!isSelf ? `onclick="challenge('${u.uid}','${u.name.replace(/'/g, "\\'")}')"` : ''}>
+    const isPlaying = u.is_playing; // Pull the new backend flag
+    
+    let cardClass = 'player-card';
+    if (isSelf) cardClass += ' self';
+    if (isPlaying) cardClass += ' playing';
+
+    let hintHtml = '';
+    if (!isSelf) {
+      if (isPlaying) {
+        // Show the yellow IN GAME tag if they are playing
+        hintHtml = '<div class="p-hint playing-tag">IN GAME</div>';
+      } else {
+        hintHtml = '<div class="p-hint">▶ challenge</div>';
+      }
+    }
+
+    // Only add the click event if they are not self AND not playing
+    const onClick = (!isSelf && !isPlaying) ? `onclick="challenge('${u.uid}','${u.name.replace(/'/g, "\\'")}')"` : '';
+
+    return `<div class="${cardClass}" ${onClick}>
       <div class="p-avatar">${initials(u.name)}</div>
       <div class="p-name">${u.name}</div>
       <div class="p-uid">${u.uid}</div>
       <div class="p-elo">${u.elo_rating}</div>
       <div class="p-elo-lbl">ELO</div>
-      ${isSelf ? '' : '<div class="p-hint">▶ challenge</div>'}
+      ${hintHtml}
     </div>`;
   }).join('');
 }
@@ -355,11 +376,12 @@ function connectWS() {
       renderPlayers(msg.users);
     } else if (msg.type === 'challenge_request') {
       pendingChallengerUid = msg.from_uid;
-      // BUG E FIX: use from_name (human name) instead of from_uid (raw ID)
       document.getElementById('challengerName').textContent = msg.from_name || msg.from_uid;
       document.getElementById('challengeModal').classList.add('visible');
     } else if (msg.type === 'challenge_declined') {
       showToast(msg.by_uid + ' declined your challenge');
+    } else if (msg.type === 'error') {
+      showToast(msg.message); // Catch backend errors like "Player in match"
     } else if (msg.type === 'game_start') {
       sessionStorage.setItem('gameInfo', JSON.stringify(msg));
       window.location.href = '/game';
@@ -378,4 +400,3 @@ async function logout() {
 </script>
 </body>
 </html>
-
